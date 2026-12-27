@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fridge door alarm 3D bench</title>
+<meta name="claude:search" content="A 3D ESP32 fridge door alarm simulator. Open or close the door and watch the countdown, LED alarm and serial monitor respond. A potentiometer sets the hall sensor threshold.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#e8eef0;--panel:#fff;--ink:#132a33;--line:#b9c9cf;--acc:#0b6e85;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0f2028;--panel:#172e38;--ink:#e3f0f3;--line:#35535f;--acc:#59c4dc}}
+:root[data-theme=dark]{--bg:#0f2028;--panel:#172e38;--ink:#e3f0f3;--line:#35535f;--acc:#59c4dc}
+*{box-sizing:inherit}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif;padding:16px}
+main{max-width:980px;margin:auto;display:grid;gap:12px}h1{font-size:1.4rem;margin:0}
+#view{height:min(55vh,440px);background:radial-gradient(circle at 40% 30%,#3d5663,#0b141a);border-radius:10px;overflow:hidden;touch-action:none;cursor:grab}
+.row{display:flex;gap:12px;flex-wrap:wrap}.box{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;flex:1 1 300px;min-width:0}
+input[type=range]{width:100%;accent-color:var(--acc)}
+button{font:inherit;padding:6px 14px;border:1px solid var(--acc);background:none;color:var(--ink);border-radius:6px;cursor:pointer;margin:6px 6px 0 0}
+#log{height:170px;overflow:auto;margin:0;font:13px/1.4 ui-monospace,monospace;white-space:pre}
+#state{font-weight:600;color:var(--acc)}
+</style>
+</head>
+<body>
+<main>
+<h1>Fridge door alarm</h1>
+<div id="view" aria-label="3D view of the circuit. Drag to rotate."></div>
+<div class="row">
+<div class="box">
+<label for="dist">Door opening: <b id="d"></b></label>
+<input id="dist" type="range" min="0" max="10" step="0.1" value="0">
+<div>Sensor value: <b id="v"></b> (door counts as open below the ADC value)</div>
+<label for="pot">Potentiometer on GPIO 36: <b id="pv"></b></label>
+<input id="pot" type="range" min="0" max="4095" step="1" value="800">
+<div>LED duty: <b id="duty"></b> / 255</div>
+<div>Program: <span id="state"></span></div>
+<button id="near">Close door</button><button id="far">Open door</button><button id="pause">Pause</button><button id="reset">Restart board</button>
+</div>
+<div class="box"><div>Serial monitor</div><pre id="log"></pre></div>
+</div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let duty=0,val=0,lines=[],dirty=false,paused=false,program,wait=0,last,lastIdle=0;
+const sensor=()=>Math.round(150/(1+Math.pow($('dist').value/4,3)));
+function print(s){lines.push(s);if(lines.length>80)lines.shift();dirty=true}
+let panel,shown='';
+function state(s){$('state').textContent=s;paintPanel(s)}
+function paintPanel(s){
+  if(!panel||s===shown)return;shown=s;
+  const m=s.match(/in (\d)/),alarm=s.startsWith('Alarm'),c=panel.image,g=c.getContext('2d');
+  g.fillStyle='#05090b';g.fillRect(0,0,c.width,c.height);g.textAlign='center';g.fillStyle=m||alarm?'#ff4a3d':'#35e08a';
+  g.font='bold 150px ui-monospace,monospace';g.fillText(m?m[1]:alarm?'0':'----',256,170);
+  g.font='bold 40px sans-serif';g.fillText(m?'Seconds to alarm':alarm?'Close the door':'Door closed',256,232);
+  panel.needsUpdate=true;
+}
+
+// Mirrors the fridge alarm code. yield = time passing in ms.
+function doorOpen(){val=sensor();return val<Math.floor($('pot').value/16)}
+function* appMain(){
+  while(true){
+    if(doorOpen()){
+      print('Door open');
+      for(let n=5;n>0&&doorOpen();n--){state('Door open, alarm in '+n);print(String(n));yield 1000}
+      if(doorOpen())print('ALARM');
+      while(doorOpen()){
+        for(let k=0;k<=510&&doorOpen();k++){duty=k<=255?k:510-k;state('Alarm: close the door');yield 10}
+      }
+      duty=0;
+    }else{duty=0;state('Door closed');print('Door closed, sensor '+val);yield 500}
+    yield 100;
+  }
+}
+function restart(){program=appMain();wait=0;duty=0;lines=[];lastIdle=-400;dirty=true}
+$('near').onclick=()=>$('dist').value=0;
+$('far').onclick=()=>$('dist').value=10;
+$('reset').onclick=restart;
+$('pause').onclick=e=>{paused=!paused;e.target.textContent=paused?'Resume':'Pause'};
+
+let renderer,scene,camera,world,magnet,bulb,glow,lamp,knob,door,cold,yaw=0,pitch=.75;
+const METAL={0xb8c0c4:1,0xd5d9dc:1,0xd9b44a:1,0xcccccc:1,0xaebfc6:.85,0x33454d:.8};
+function mesh(geo,color,x,y,z,parent=world){const k=METAL[color]||0;const m=new THREE.Mesh(geo,new THREE.MeshStandardMaterial({color:new THREE.Color(color).convertSRGBToLinear(),roughness:k?.28:.42,metalness:k}));m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;parent.add(m);return m}
+function rounded(w,h,d){const r=Math.min(.08,Math.min(w,h,d)/4);if(r<.025)return new THREE.BoxGeometry(w,h,d);
+  const a=w/2-r,b=h/2-r,p=new THREE.Shape();p.moveTo(-a,-b);p.lineTo(a,-b);p.lineTo(a,b);p.lineTo(-a,b);
+  const g=new THREE.ExtrudeGeometry(p,{depth:d-2*r,bevelThickness:r,bevelSize:r,bevelSegments:3});g.center();return g}
+const box=(w,h,d,c,x,y,z,p)=>mesh(rounded(w,h,d),c,x,y,z,p);
+function tex(w,h,paint){const c=document.createElement('canvas');c.width=w;c.height=h;paint(c.getContext('2d'));const t=new THREE.CanvasTexture(c);t.encoding=THREE.sRGBEncoding;return t}
+function scenery(){
+  renderer.outputEncoding=THREE.sRGBEncoding;renderer.toneMapping=THREE.ACESFilmicToneMapping;
+  renderer.shadowMap.enabled=true;renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+  // studio reflections
+  const env=tex(512,256,g=>{const l=g.createLinearGradient(0,0,0,256);l.addColorStop(0,'#dfe9f2');l.addColorStop(.55,'#777b80');l.addColorStop(1,'#2b211a');g.fillStyle=l;g.fillRect(0,0,512,256);g.fillStyle='#fff';g.fillRect(60,40,90,60);g.fillRect(330,30,50,100)});
+  env.mapping=THREE.EquirectangularReflectionMapping;
+  scene.environment=new THREE.PMREMGenerator(renderer).fromEquirectangular(env).texture;
+  const wood=tex(1024,512,g=>{g.fillStyle='#8b5a33';g.fillRect(0,0,1024,512);for(let i=0;i<700;i++){g.strokeStyle=`rgba(${i%2?'50,25,8':'190,135,85'},.18)`;g.lineWidth=1+Math.random()*3;const y=Math.random()*512;g.beginPath();g.moveTo(0,y);g.bezierCurveTo(300,y+12,700,y-12,1024,y+4);g.stroke()}});
+  const top=new THREE.Mesh(new THREE.BoxGeometry(14,.5,8.6),new THREE.MeshStandardMaterial({map:wood,roughness:.45}));top.position.set(0,-.36,-.6);top.receiveShadow=true;world.add(top);
+  const tiles=tex(512,512,g=>{g.fillStyle='#8fa3a8';g.fillRect(0,0,512,512);g.fillStyle='#d7e3e2';for(let y=0;y<8;y++)for(let x=-1;x<5;x++)g.fillRect(x*128+(y%2)*64+3,y*64+3,122,58)});
+  tiles.wrapS=tiles.wrapT=THREE.RepeatWrapping;tiles.repeat.set(3,2);
+  const wall=new THREE.Mesh(new THREE.PlaneGeometry(18,10),new THREE.MeshStandardMaterial({map:tiles,roughness:.3}));wall.position.set(0,4,-4.9);wall.receiveShadow=true;world.add(wall);
+}
+function food(){
+  const ball=(r,c,x,y,z)=>mesh(new THREE.SphereGeometry(r,24,18),c,x,y,z);
+  const cyl=(a,b,h,c,x,y,z)=>mesh(new THREE.CylinderGeometry(a,b,h,24),c,x,y,z);
+  for(const [x,c] of [[0,0x2e8b57],[.55,0xe8a317]]){cyl(.22,.22,.65,c,x,2.8,-3);cyl(.08,.2,.22,c,x,3.23,-3);cyl(.09,.09,.08,0xf4f4f4,x,3.38,-3)}
+  cyl(.2,.2,.45,0xc0392b,1.5,2.7,-3);cyl(.2,.2,.45,0x2f66c9,2.05,2.7,-3);
+  for(const [x,c] of [[0,0xd62f2f],[.5,0xf28c1b],[1,0x7cb342]]){ball(.25,c,x,1.5,-2.9);cyl(.02,.02,.14,0x5a3a1a,x,1.77,-2.9)}
+  box(.7,.8,.5,0xf5f5ef,2,1.65,-3);box(1,.4,.6,0xf2c94c,1.6,3.9,-3);ball(.3,0xf1e3c6,.2,4,-3).scale.y=1.25;
+  cold=new THREE.PointLight(0xdff1ff,0,4);cold.position.set(1,4.6,-2.7);world.add(cold);
+}
+function wire(pts,color){const c=new THREE.CatmullRomCurve3(pts.map(p=>new THREE.Vector3(...p)));mesh(new THREE.TubeGeometry(c,40,.07,8),color,0,0,0)}
+function label(text,x,y,z,parent=world){const c=document.createElement('canvas');c.width=256;c.height=64;const g=c.getContext('2d');g.font='bold 34px sans-serif';g.fillStyle='#fff';g.textAlign='center';g.fillText(text,128,44);
+  const s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c),depthTest:false,toneMapped:false}));s.scale.set(2.4,.6,1);s.position.set(x,y,z);parent.add(s)}
+function build(){
+  renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2));$('view').appendChild(renderer.domElement);
+  scene=new THREE.Scene();camera=new THREE.PerspectiveCamera(42,1,.1,100);world=new THREE.Group();scene.add(world);
+  scene.add(new THREE.HemisphereLight(0xcfe3ff,0x3a2a1c,.35));const sun=new THREE.DirectionalLight(0xffe4c0,1.6);sun.position.set(-5,10,7);sun.castShadow=true;sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-.0005;sun.shadow.radius=4;Object.assign(sun.shadow.camera,{left:-10,right:10,top:10,bottom:-10});scene.add(sun);
+  scenery();food();
+  // ESP32 board
+  box(3,.2,4.6,0x14222b,-1,0,0);box(1.8,.3,2,0xb8c0c4,-1,.25,-.7);box(.8,.3,.5,0xd5d9dc,-1,.25,2.1);
+  for(let i=0;i<14;i++)for(const x of [-2.35,.35])box(.12,.4,.12,0xd9b44a,x,.2,-2+i*.3);
+  label('ESP32',-1,1,-.7);label('Hall sensor (on chip)',-1,1.5,-1.6);label('GPIO 12',.4,.9,.7);
+  // LED and resistor
+  box(2,.3,1.6,0xf1f1ea,3.6,0,.7);
+  bulb=mesh(new THREE.SphereGeometry(.45,24,18),0x8a1f1f,3.6,1,.7);
+  mesh(new THREE.CylinderGeometry(.45,.45,.5,24),0x8a1f1f,3.6,.75,.7).material=bulb.material;
+  for(const x of [3.4,3.8])box(.06,.5,.06,0xcccccc,x,.35,.7);
+  lamp=new THREE.PointLight(0xff3b30,0,7);lamp.position.set(3.6,1.2,.7);world.add(lamp);
+  glow=mesh(new THREE.SphereGeometry(.75,24,18),0xff3b30,3.6,1,.7);glow.material=new THREE.MeshBasicMaterial({color:0xff5040,transparent:true,opacity:0,depthWrite:false});
+  box(1,.25,.25,0xd8b98a,1.8,.3,.7);
+  wire([[.35,.3,.7],[.8,.5,.7],[1.3,.3,.7]],0xf2c230);wire([[2.3,.3,.7],[2.8,.6,.7],[3.4,.2,.7]],0xf2c230);
+  wire([[3.8,.2,.7],[3.6,.2,2.4],[1.5,.2,2.6],[.35,.2,1.9]],0x222222);label('Alarm LED',3.6,2,.7);
+  // potentiometer
+  box(1.1,.5,1.1,0x2f66c9,-4,.15,2.4);knob=mesh(new THREE.CylinderGeometry(.35,.35,.4,24),0xd5d9dc,-4,.6,2.4);box(.08,.05,.35,0x111111,0,.23,.17,knob);
+  wire([[-3.45,.3,2.4],[-3,.6,2],[-2.35,.3,1.6]],0x3fae5a);label('Potentiometer',-4,1.4,2.4);
+  // magnet
+  magnet=new THREE.Group();world.add(magnet);
+  box(.5,.6,.6,0xd33a2f,-.25,0,0,magnet);box(.5,.6,.6,0x2f66c9,.25,0,0,magnet);label('Door magnet',0,.8,0,magnet);
+  // fridge
+  const white=0xdfe7ea;
+  box(3.4,5,.15,white,1,2.4,-3.45);for(const x of [-.65,2.65])box(.12,5,1,white,x,2.4,-2.95);
+  for(const y of [0,2.4,4.9])box(3.4,.12,1,white,1,y,-2.95);
+  door=new THREE.Group();door.position.set(2.7,0,-2.4);world.add(door);
+  box(3.4,5,.2,0xaebfc6,-1.7,2.4,0,door);box(.15,1.4,.15,0x33454d,-3,2.6,.2,door);box(.4,.4,.15,0xd33a2f,-3.1,4.3,.15,door);
+  label('Fridge',1,5.6,-2.9);
+  panel=tex(512,256,()=>{});
+  box(2,1.1,.08,0x33454d,-1.7,3.4,.13,door);
+  const lcd=new THREE.Mesh(new THREE.PlaneGeometry(1.85,.93),new THREE.MeshBasicMaterial({map:panel,toneMapped:false}));lcd.position.set(-1.7,3.4,.18);door.add(lcd);
+  // drag to rotate
+  let px,py,down=false;const v=$('view');
+  v.onpointerdown=e=>{down=true;px=e.clientX;py=e.clientY;v.setPointerCapture(e.pointerId)};
+  v.onpointerup=v.onpointercancel=()=>down=false;
+  v.onpointermove=e=>{if(!down)return;yaw+=(e.clientX-px)*.008;pitch=Math.min(1.45,Math.max(.2,pitch+(e.clientY-py)*.006));px=e.clientX;py=e.clientY};
+}
+function draw(){
+  if(!renderer)return;
+  const w=$('view').clientWidth,h=$('view').clientHeight;
+  renderer.setSize(w,h,false);renderer.domElement.style.cssText='width:100%;height:100%';
+  camera.aspect=w/h;camera.updateProjectionMatrix();
+  const r=Math.max(16,21/camera.aspect);
+  camera.position.set(r*Math.cos(pitch)*Math.sin(yaw),r*Math.sin(pitch),r*Math.cos(pitch)*Math.cos(yaw));camera.lookAt(-.5,1.2,0);
+  cold.intensity=+$('dist').value?1.6:0;
+  door.rotation.y=$('dist').value*.14;
+  magnet.position.set(-2.3-$('dist').value*.32,.6,-.7);
+  knob.rotation.y=2.4-$('pot').value/4095*4.8;
+  const b=duty/255;bulb.material.emissive.setHex(0xff3b30);bulb.material.emissiveIntensity=b;lamp.intensity=b*2.5;glow.material.opacity=b*.35;
+  renderer.render(scene,camera);
+}
+function frame(t){
+  const dt=Math.min(t-(last??t),100);last=t;
+  if(!paused){wait-=dt;while(wait<=0)wait+=program.next().value}
+  $('d').textContent=(+$('dist').value).toFixed(1)+' cm'+(+$('dist').value?'':' (closed)');$('v').textContent=sensor();$('duty').textContent=duty;$('pv').textContent=$('pot').value+' (ADC value '+Math.floor($('pot').value/16)+')';
+  if(dirty){$('log').textContent=lines.join('\n');$('log').scrollTop=1e6;dirty=false}
+  draw();requestAnimationFrame(frame);
+}
+try{build()}catch(e){renderer=null;$('view').textContent='3D view could not load. The controls and serial monitor still work.'}
+restart();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
